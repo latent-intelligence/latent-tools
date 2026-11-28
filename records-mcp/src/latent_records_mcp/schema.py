@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at fe6e28c, below this header:
+# Verbatim copy of kb-store at 6207a16, below this header:
 #   src/kb_store/schema.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
@@ -11,6 +11,7 @@ out of its store still says what it is. Required columns are listed in
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -269,3 +270,77 @@ def vector_schema(dims: int, meta: dict[str, str]) -> pa.Schema:
         ],
         metadata=_stamp(meta),
     )
+
+
+# -- metadata fields ------------------------------------------------------------------
+
+FIELD_KEY = b"records.field"
+"""A field column's Arrow metadata: ``<kind>:<index>``. It marks the column as a
+declared field, so it can be added or dropped without touching the rest."""
+
+FIELD_NAME = re.compile(r"[a-z][a-z0-9_]*")
+
+
+@dataclass(frozen=True)
+class FieldKind:
+    """What one kind of field holds, and the scalar index that serves it best."""
+
+    arrow: pa.DataType
+    index: str
+    indexes: tuple[str, ...]
+    """The indexes a field of this kind may take."""
+
+
+FIELD_KINDS: dict[str, FieldKind] = {
+    "text": FieldKind(pa.string(), "bitmap", ("bitmap", "btree", "none")),
+    "integer": FieldKind(pa.int64(), "btree", ("btree", "bitmap", "none")),
+    "number": FieldKind(pa.float64(), "btree", ("btree", "none")),
+    "boolean": FieldKind(pa.bool_(), "bitmap", ("bitmap", "none")),
+    "date": FieldKind(pa.date32(), "btree", ("btree", "none")),
+    "list": FieldKind(pa.list_(pa.string()), "label_list", ("label_list", "none")),
+}
+
+
+@dataclass(frozen=True)
+class Field:
+    """A metadata field a store declares: a column on every item and vector table."""
+
+    name: str
+    kind: str
+    index: str
+
+    def arrow(self) -> pa.Field:
+        tag = f"{self.kind}:{self.index}".encode()
+        return pa.field(
+            self.name, FIELD_KINDS[self.kind].arrow, metadata={FIELD_KEY: tag}
+        )
+
+
+def reserved_names() -> frozenset[str]:
+    """Column names a field may not take: every column the store writes itself."""
+    names = {n for t in ITEM_TABLES.values() for n in t.schema.names}
+    names |= set(vector_schema(1, {}).names)
+    return frozenset(names | {"_distance", "_score", "_relevance_score", "_rowid"})
+
+
+def with_fields(schema: pa.Schema, fields: tuple[Field, ...]) -> pa.Schema:
+    """A table's schema with the store's field columns after its own."""
+    return pa.schema([*schema, *(f.arrow() for f in fields)], metadata=schema.metadata)
+
+
+def without_fields(schema: pa.Schema) -> pa.Schema:
+    """A table's schema without its field columns: what its kind fixes."""
+    own = [f for f in schema if FIELD_KEY not in (f.metadata or {})]
+    return pa.schema(own, metadata=schema.metadata)
+
+
+def fields_of(schema: pa.Schema) -> dict[str, Field]:
+    """The field columns a table holds, by name, read from their metadata."""
+    out: dict[str, Field] = {}
+    for column in schema:
+        tag = (column.metadata or {}).get(FIELD_KEY)
+        if tag is None:
+            continue
+        kind, _, index = tag.decode().partition(":")
+        out[column.name] = Field(column.name, kind, index)
+    return out

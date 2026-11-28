@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at fe6e28c, below this header:
+# Verbatim copy of kb-store at 6207a16, below this header:
 #   src/kb_store/backends/base.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
@@ -13,12 +13,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Protocol
 
 import numpy as np
 import pyarrow as pa
 
-Scalar = str | int | bool
+Scalar = str | int | float | bool | date
 
 
 @dataclass(frozen=True)
@@ -41,7 +42,49 @@ class Contains:
     values: tuple[str, ...]
 
 
-Filter = Eq | In | Contains
+@dataclass(frozen=True)
+class ContainsAll:
+    """A list column holding every one of the values."""
+
+    column: str
+    values: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Compare:
+    """A column above or below a value: ``op`` is ``>``, ``>=``, ``<`` or ``<=``."""
+
+    column: str
+    op: str
+    value: Scalar
+
+
+@dataclass(frozen=True)
+class Present:
+    """A column holding a value (``True``) or none (``False``)."""
+
+    column: str
+    present: bool = True
+
+
+@dataclass(frozen=True)
+class And:
+    filters: tuple[Filter, ...]
+
+
+@dataclass(frozen=True)
+class Or:
+    filters: tuple[Filter, ...]
+
+
+@dataclass(frozen=True)
+class Not:
+    """Every row the filter does not match, a row with no value among them."""
+
+    filter: Filter
+
+
+Filter = Eq | In | Contains | ContainsAll | Compare | Present | And | Or | Not
 
 
 class Backend(Protocol):

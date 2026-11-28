@@ -1,19 +1,21 @@
-# Verbatim copy of kb-store at fe6e28c, below this header:
+# Verbatim copy of kb-store at 6207a16, below this header:
 #   src/kb_store/backends/lance.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
 """The LanceDB backend. The only module that writes LanceDB SQL.
 
-Filters arrive as `Eq` / `In` / `Contains` and become SQL here, through one literal
+Filters arrive as the structures in `base.py` and become SQL here, through one literal
 encoder, so a value can never become syntax. Column names are checked against the
 table's schema before they reach a query.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Sequence
+from datetime import date
 from typing import Any
 from urllib.parse import urlparse
 
@@ -24,7 +26,20 @@ from lancedb.index import FTS, Bitmap, BTree, IvfPq, LabelList
 from lancedb.query import PhraseQuery
 
 from ..errors import StoreError
-from .base import Contains, Eq, Filter, In, Scalar
+from ..schema import FIELD_KEY, without_fields
+from .base import (
+    And,
+    Compare,
+    Contains,
+    ContainsAll,
+    Eq,
+    Filter,
+    In,
+    Not,
+    Or,
+    Present,
+    Scalar,
+)
 
 VECTOR_INDEX_MIN_ROWS = 50_000
 
@@ -38,11 +53,18 @@ STAMP = b"records.format_version"
 DRIVE = re.compile(r"^[A-Za-z]:$")
 
 
+COMPARE = (">", ">=", "<", "<=")
+
+
 def _literal(value: Scalar) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float) and math.isfinite(value):
+        return repr(value)
+    if isinstance(value, date):
+        return f"date '{value.isoformat()}'"
     if isinstance(value, str):
         return "'" + value.replace("'", "''") + "'"
     raise StoreError(f"cannot filter on {value!r}")
@@ -64,17 +86,43 @@ def _fts_name(column: str) -> str:
 
 
 def to_sql(where: Filter, schema: pa.Schema) -> str:
-    column = _column(where.column, schema)
+    if isinstance(where, And | Or):
+        if not where.filters:
+            return "true" if isinstance(where, And) else "false"
+        joined = f" {type(where).__name__.upper()} ".join(
+            f"({to_sql(f, schema)})" for f in where.filters
+        )
+        return f"({joined})"
+    if isinstance(where, Not):
+        return f"(({to_sql(where.filter, schema)}) IS NOT TRUE)"
+    column = _quoted(_column(where.column, schema))
     if isinstance(where, Eq):
         return f"{column} = {_literal(where.value)}"
+    if isinstance(where, Compare):
+        if where.op not in COMPARE:
+            raise StoreError(f"unknown comparison {where.op!r}")
+        return f"{column} {where.op} {_literal(where.value)}"
+    if isinstance(where, Present):
+        return f"{column} IS {'NOT ' if where.present else ''}NULL"
     if not where.values:
-        return "false"
+        return "true" if isinstance(where, ContainsAll) else "false"
     values = ", ".join(_literal(v) for v in where.values)
     if isinstance(where, In):
         return f"{column} IN ({values})"
     if isinstance(where, Contains):
         return f"array_has_any({column}, [{values}])"
+    if isinstance(where, ContainsAll):
+        return f"array_has_all({column}, [{values}])"
     raise StoreError(f"unknown filter {where!r}")
+
+
+def _quoted(column: str) -> str:
+    """A checked column name, quoted, so a field named like an SQL word still reads."""
+    return f'"{column}"'
+
+
+def _fields(schema: pa.Schema) -> dict[str, pa.Field]:
+    return {f.name: f for f in schema if FIELD_KEY in (f.metadata or {})}
 
 
 def _canonical(uri: str) -> str:
@@ -152,13 +200,36 @@ class LanceBackend:
                     f"{(existing.metadata or {}).get(STAMP)!r}; this package writes "
                     f"{(schema.metadata or {}).get(STAMP)!r}"
                 )
-            if not existing.remove_metadata().equals(schema.remove_metadata()):
+            if (
+                not without_fields(existing)
+                .remove_metadata()
+                .equals(without_fields(schema).remove_metadata())
+            ):
                 raise StoreError(
                     f"table {name!r} has columns {existing.names}, expected "
                     f"{schema.names}; the store was written by another version"
                 )
+            self._fit_fields(name, _fields(existing), _fields(schema))
             return
         self._tables[name] = self._db.create_table(name, schema=schema)
+
+    def _fit_fields(
+        self, name: str, have: dict[str, pa.Field], want: dict[str, pa.Field]
+    ) -> None:
+        """Drop the field columns no longer declared, or declared anew, with their
+        indexes; then add the ones missing, empty."""
+        table = self._table(name)
+        stale = [
+            n for n, f in have.items() if n not in want or not f.equals(want[n], True)
+        ]
+        if stale:
+            for index in table.list_indices():
+                if index.columns and index.columns[0] in stale:
+                    table.drop_index(index.name)
+            table.drop_columns(stale)
+        missing = [f for n, f in want.items() if n not in have or n in stale]
+        if missing:
+            table.add_columns(pa.schema(missing))
 
     def schema(self, name: str) -> pa.Schema:
         return self._table(name).schema

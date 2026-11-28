@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at fe6e28c, below this header:
+# Verbatim copy of kb-store at 6207a16, below this header:
 #   src/kb_store/search.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
@@ -16,6 +16,7 @@ searched the same way as one built here.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import unicodedata
@@ -25,7 +26,19 @@ from typing import Any, Literal
 
 import numpy as np
 
-from .backends.base import Backend, Contains, Eq, Filter, In
+from .backends.base import (
+    And,
+    Backend,
+    Compare,
+    Contains,
+    ContainsAll,
+    Eq,
+    Filter,
+    In,
+    Not,
+    Or,
+    Present,
+)
 from .embedders.base import ImageEmbedder, TextEmbedder, load_embedder
 from .embedders.windowed import embed_windowed
 from .errors import StoreError
@@ -123,6 +136,7 @@ def contains(
     *,
     tables: Sequence[str] | None = None,
     record_id: str | None = None,
+    where: Filter | None = None,
 ) -> Presence:
     """Rows whose text holds the phrase. The full-text index proposes candidates,
     stemmed and folded; only rows whose text matches the phrase exactly count. The
@@ -136,7 +150,7 @@ def contains(
     if unknown:
         raise StoreError(f"{unknown} are not among {list(known)}")
     names = [n for n in tables if n in set(backend.table_names())]
-    where = _scope(record_id)
+    where = _scope(record_id, where)
     matched = [
         hit
         for name in names
@@ -209,8 +223,131 @@ def embed_query(entry: dict[str, Any], query: str | bytes) -> np.ndarray:
     return np.asarray(embedder.embed_texts([query], query=True)[0])
 
 
-def _scope(record_id: str | None) -> Filter | None:
-    return Eq("record_id", record_id) if record_id else None
+COMPARISONS = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}
+OPERATORS = ("$eq", "$ne", *COMPARISONS, "$in", "$nin", "$all", "$exists")
+ORDERED = ("integer", "number", "date")
+
+
+def parse_where(
+    where: Mapping[str, Any] | None, fields: Mapping[str, Any]
+) -> Filter | None:
+    """A filter on a store's fields, written as JSON: ``{"year": {"$gte": 2015},
+    "type": "manual"}``. Each key is a field, or ``$and`` / ``$or`` (a list of
+    filters) or ``$not`` (one); a field takes a value, or an object of operators
+    (``$eq $ne $gt $gte $lt $lte $in $nin $all $exists``); keys are all required. A
+    list field matches a value it holds: ``$in`` any of them, ``$all`` every one.
+    ``$ne``, ``$nin`` and ``$not`` keep a row with no value.
+
+    Raises:
+        StoreError: a field the store does not declare, an operator its kind does
+            not take, or a value not of its kind.
+    """
+    if where is None:
+        return None
+    return _where(where, fields)
+
+
+def _where(where: Any, fields: Mapping[str, Any]) -> Filter:
+    if not isinstance(where, Mapping) or not where:
+        raise StoreError("a filter is a non-empty object")
+    parts: list[Filter] = []
+    for key, value in where.items():
+        if key in ("$and", "$or"):
+            if not isinstance(value, list) or not value:
+                raise StoreError(f"{key} takes a non-empty list of filters")
+            inner = tuple(_where(v, fields) for v in value)
+            parts.append(And(inner) if key == "$and" else Or(inner))
+        elif key == "$not":
+            parts.append(Not(_where(value, fields)))
+        elif key in fields:
+            parts.extend(_field(key, str(fields[key]["kind"]), value))
+        else:
+            declared = sorted(fields) or "none"
+            raise StoreError(
+                f"no field {key!r} to filter on; the store's fields: {declared}"
+            )
+    return parts[0] if len(parts) == 1 else And(tuple(parts))
+
+
+def _field(name: str, kind: str, value: Any) -> list[Filter]:
+    if not isinstance(value, Mapping):
+        return [_equal(name, kind, value)]
+    if not value:
+        raise StoreError(f"field {name!r}: give a value or an operator")
+    out: list[Filter] = []
+    for op, operand in value.items():
+        if op not in OPERATORS:
+            raise StoreError(f"field {name!r}: {op!r} is not one of {list(OPERATORS)}")
+        if op == "$eq":
+            out.append(_equal(name, kind, operand))
+        elif op == "$ne":
+            out.append(Not(_equal(name, kind, operand)))
+        elif op in COMPARISONS:
+            if kind not in ORDERED:
+                raise StoreError(f"field {name!r}: a {kind} field takes no {op}")
+            out.append(Compare(name, COMPARISONS[op], _value(name, kind, operand)))
+        elif op in ("$in", "$nin"):
+            values = _values(name, kind, operand, op)
+            found: Filter = (
+                Contains(name, values) if kind == "list" else In(name, values)
+            )
+            out.append(found if op == "$in" else Not(found))
+        elif op == "$all":
+            if kind != "list":
+                raise StoreError(f"field {name!r}: $all is for a list field")
+            out.append(ContainsAll(name, _values(name, kind, operand, op)))
+        else:
+            if not isinstance(operand, bool):
+                raise StoreError(f"field {name!r}: $exists takes true or false")
+            out.append(Present(name, operand))
+    return out
+
+
+def _equal(name: str, kind: str, value: Any) -> Filter:
+    if kind == "list":
+        return Contains(name, (_value(name, kind, value),))
+    return Eq(name, _value(name, kind, value))
+
+
+def _values(name: str, kind: str, operand: Any, op: str) -> tuple[Any, ...]:
+    if not isinstance(operand, list) or not operand:
+        raise StoreError(f"field {name!r}: {op} takes a non-empty list")
+    return tuple(_value(name, kind, v) for v in operand)
+
+
+def _value(name: str, kind: str, value: Any) -> Any:
+    """One value as its field's column holds it; a list field's values are strings."""
+    if kind == "date" and isinstance(value, str):
+        try:
+            return dt.date.fromisoformat(value)
+        except ValueError:
+            pass
+    ok = {
+        "text": isinstance(value, str),
+        "list": isinstance(value, str),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, int | float) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+        "date": False,
+    }.get(kind, False)
+    if not ok:
+        shape = {
+            "text": "a string",
+            "list": "a string",
+            "integer": "a whole number",
+            "number": "a number",
+            "boolean": "true or false",
+            "date": "a date written YYYY-MM-DD",
+        }.get(kind, kind)
+        raise StoreError(f"field {name!r}: {value!r} is not {shape}")
+    return float(value) if kind == "number" else value
+
+
+def _scope(record_id: str | None, where: Filter | None = None) -> Filter | None:
+    scoped = Eq("record_id", record_id) if record_id else None
+    if scoped and where:
+        return And((scoped, where))
+    return scoped or where
 
 
 def _vector(
@@ -219,14 +356,14 @@ def _vector(
     target: str,
     query: str | bytes,
     limit: int,
-    record_id: str | None,
+    where: Filter | None,
 ) -> list[tuple[str, float]]:
     table = entry["targets"][target]["table"]
     vector = embed_query(entry, query)
 
     def fetch(depth: int) -> list[tuple[str, float]]:
         rows = backend.vector_search(
-            table, vector, limit=depth, where=_scope(record_id)
+            table, vector, limit=depth, where=where
         ).to_pylist()
         return [(r["id"], 1.0 - float(r["_distance"])) for r in rows]
 
@@ -234,7 +371,7 @@ def _vector(
 
 
 def _fts(
-    backend: Backend, source: str, query: str, limit: int, record_id: str | None
+    backend: Backend, source: str, query: str, limit: int, where: Filter | None
 ) -> list[tuple[str, float]]:
     """Full-text ranking of one table; none from a table the store was built
     without, as `contains` reads it (a store older than its part kind)."""
@@ -243,7 +380,7 @@ def _fts(
 
     def fetch(depth: int) -> list[tuple[str, float]]:
         rows = backend.text_search(
-            source, query, column="text", limit=depth, where=_scope(record_id)
+            source, query, column="text", limit=depth, where=where
         ).to_pylist()
         return [(r["id"], float(r["_score"])) for r in rows]
 
@@ -283,7 +420,10 @@ def search(
     limit: int = 10,
     record_id: str | None = None,
     expand_refs: bool = False,
+    where: Filter | None = None,
 ) -> list[Hit]:
+    """One ranking of one target. ``where`` (from :func:`parse_where`) and
+    ``record_id`` narrow both rankings to the same rows before they are ranked."""
     if target not in TARGETS:
         raise StoreError(f"target {target!r} is not one of {sorted(TARGETS)}")
     if mode not in MODES:
@@ -296,6 +436,7 @@ def search(
             f"{mode} search needs text on both sides; use mode `vector` for images"
         )
     source = TARGETS[target].table
+    scope = _scope(record_id, where)
 
     chosen: str | None = None
     vector: list[tuple[str, float]] = []
@@ -303,16 +444,16 @@ def search(
     if mode == "fts":
         if space is not None:
             raise StoreError("full-text search uses no space; drop `space`")
-        ranking = lexical = _fts(backend, source, str(query), limit, record_id)
+        ranking = lexical = _fts(backend, source, str(query), limit, scope)
         kind = "bm25"
     else:
         chosen = choose_space(spaces, target, space)
         entry = spaces[chosen]
         depth = limit * HYBRID_DEPTH if mode == "hybrid" else limit
-        ranking = vector = _vector(backend, entry, target, query, depth, record_id)
+        ranking = vector = _vector(backend, entry, target, query, depth, scope)
         kind = "cosine_similarity"
         if mode == "hybrid":
-            lexical = _fts(backend, source, str(query), depth, record_id)
+            lexical = _fts(backend, source, str(query), depth, scope)
             ranking = _rrf(vector, lexical)
             kind = "rrf"
     ranks = (_positions(vector), _positions(lexical))

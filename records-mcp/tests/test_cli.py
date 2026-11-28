@@ -248,7 +248,7 @@ async def _starts(entry: dict[str, Any]) -> None:
         started = await session.initialize()
         assert started.server_info.name == STORE_ID
         tools = [t.name for t in (await session.list_tools()).tools]
-        assert tools == ["describe", "search", "contains", "get"]
+        assert tools == ["describe", "search", "contains", "fields", "get"]
         result = await session.call_tool("contains", {"phrase": "frame card"})
         assert json.loads(result.content[0].text)["total"] == 4  # type: ignore[union-attr]
 

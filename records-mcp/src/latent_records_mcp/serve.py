@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at e859313, below this header:
+# Verbatim copy of kb-store at 6207a16, below this header:
 #   src/kb_store/serve.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
@@ -466,11 +466,13 @@ def build_server(store: Store) -> Any:
         limit: int = 10,
         record_id: str | None = None,
         expand_refs: bool = False,
+        where: dict[str, Any] | None = None,
     ) -> SearchReply:
         """Rank one target (chunks, tables, figure_captions, equations,
         figure_images) in one space by vector, fts or hybrid, 1 to 50 hits. Name a
         space when several cover the target (see describe); figure_images take mode
-        "vector" only."""
+        "vector" only. `where` keeps only rows whose fields match, before ranking:
+        {"year": {"$gte": 2015}, "type": "manual"}; see the fields tool."""
         if mode not in MODES:
             raise ToolError(f"mode must be one of {list(MODES)}")
         if not 1 <= limit <= MAX_LIMIT:
@@ -500,6 +502,7 @@ def build_server(store: Store) -> Any:
                     limit=limit,
                     record_id=within,
                     expand_refs=expand_refs,
+                    where=where,
                 )
 
         hits = guarded(ranked)
@@ -510,13 +513,19 @@ def build_server(store: Store) -> Any:
 
     @server.tool(name="contains", annotations=read_only)
     def contains_tool(
-        phrase: str, record_id: str | None = None, tables: list[str] | None = None
+        phrase: str,
+        record_id: str | None = None,
+        tables: list[str] | None = None,
+        where: dict[str, Any] | None = None,
     ) -> ContainsReply:
         """Whether a phrase occurs, exactly (whole words, in order, any case), and
-        where. total 0 means it does not occur."""
+        where, in the rows `where` keeps (as search takes it). total 0 means it does
+        not occur."""
         within = scope(record_id)
         found = guarded(
-            lambda: store.contains(phrase, tables=tables or None, record_id=within)
+            lambda: store.contains(
+                phrase, tables=tables or None, record_id=within, where=where
+            )
         )
         return {
             "phrase": found.phrase,
@@ -525,6 +534,14 @@ def build_server(store: Store) -> Any:
             "ids": keys.names(found.ids),
             "truncated": found.truncated,
         }
+
+    @server.tool(name="fields", annotations=read_only)
+    def fields_tool() -> dict[str, Any]:
+        """The fields search and contains can filter on with `where`: each one's
+        kind (text, integer, number, boolean, date, list), how many records hold no
+        value, and its values with record counts, or its range. Filter with $eq $ne
+        $gt $gte $lt $lte $in $nin $all $exists, and $and, $or, $not."""
+        return {"fields": guarded(store.field_summary)}
 
     @server.tool(name="get", annotations=read_only)
     def get_tool(id: str) -> dict[str, Any]:
@@ -536,7 +553,7 @@ def build_server(store: Store) -> Any:
             raise ToolError(f"no row {bare!r}")
         return row
 
-    for tool in (describe_tool, search_tool, contains_tool, get_tool):
+    for tool in (describe_tool, search_tool, contains_tool, fields_tool, get_tool):
         declared[tool.__name__.removesuffix("_tool")] = set(
             inspect.signature(tool).parameters
         )

@@ -16,10 +16,20 @@ pytestmark = pytest.mark.anyio
 CONTRACT: dict[str, tuple[set[str], list[str]]] = {
     "describe": (set(), []),
     "search": (
-        {"query", "target", "space", "mode", "limit", "record_id", "expand_refs"},
+        {
+            "query",
+            "target",
+            "space",
+            "mode",
+            "limit",
+            "record_id",
+            "expand_refs",
+            "where",
+        },
         ["query"],
     ),
-    "contains": ({"phrase", "record_id", "tables"}, ["phrase"]),
+    "contains": ({"phrase", "record_id", "tables", "where"}, ["phrase"]),
+    "fields": (set(), []),
     "get": ({"id"}, ["id"]),
 }
 
