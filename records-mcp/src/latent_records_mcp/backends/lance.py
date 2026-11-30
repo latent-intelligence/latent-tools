@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at 6207a16, below this header:
+# Verbatim copy of kb-store at f2a376f, below this header:
 #   src/kb_store/backends/lance.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
@@ -15,6 +15,7 @@ import math
 import os
 import re
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from typing import Any
 from urllib.parse import urlparse
@@ -147,12 +148,17 @@ def _on_disk(uri: str) -> str | None:
     return path[1:] if os.name == "nt" and DRIVE.match(path[1:3]) else path
 
 
+OPTIMIZE_WORKERS = 4
+"""How many tables `optimize_pending` compacts at once."""
+
+
 class LanceBackend:
     def __init__(self, uri: str, storage_options: dict[str, str] | None = None):
         self.uri = _canonical(uri)
         self._storage_options = storage_options
         self._connection: Any = None
         self._tables: dict[str, Any] = {}
+        self._pending: set[str] = set()
 
     @property
     def _db(self) -> Any:
@@ -251,9 +257,18 @@ class LanceBackend:
             merge = merge.when_not_matched_by_source_delete(to_sql(scope, table.schema))
         merge.execute(rows.cast(table.schema))
 
+    def append(self, name: str, rows: pa.Table) -> None:
+        table = self._table(name)
+        if rows.num_rows:
+            table.add(rows.cast(table.schema))
+
     def delete(self, name: str, where: Filter) -> None:
         table = self._table(name)
-        table.delete(to_sql(where, table.schema))
+        sql = to_sql(where, table.schema)
+        if not table.count_rows(sql):
+            return
+        table.delete(sql)
+        self._pending.add(name)
 
     def read(
         self,
@@ -352,6 +367,7 @@ class LanceBackend:
         label_list: Sequence[str] = (),
         fts: str | None = None,
         vector: str | None = None,
+        only: bool = False,
     ) -> None:
         table = self._table(name)
         rows = table.count_rows()
@@ -364,6 +380,15 @@ class LanceBackend:
                 if stale and old.columns == [fts]:
                     table.drop_index(old.name)
             indices = table.list_indices()
+        if only:
+            declared = {*btree, *bitmap, *label_list, *([fts] if fts else []), vector}
+            undeclared = [
+                i for i in indices if i.columns and i.columns[0] not in declared
+            ]
+            for old in undeclared:
+                table.drop_index(old.name)
+            if undeclared:
+                indices = table.list_indices()
         have = {i.columns[0] for i in indices}
         wanted: list[tuple[str, Any]] = [
             *((c, BTree()) for c in btree),
@@ -381,7 +406,27 @@ class LanceBackend:
                     config=config,
                     name=_fts_name(column) if isinstance(config, FTS) else None,
                 )
-        table.optimize()
+        self._pending.add(name)
+
+    def optimize_pending(self) -> None:
+        held = set(self.table_names())
+        names = sorted(n for n in self._pending if n in held)
+        self._pending.clear()
+        tables = [self._table(n) for n in names]
+        if not tables:
+            return
+        with ThreadPoolExecutor(max_workers=min(len(tables), OPTIMIZE_WORKERS)) as pool:
+            futures = [pool.submit(t.optimize) for t in tables]
+        failed = [
+            (name, e)
+            for name, f in zip(names, futures, strict=True)
+            if (e := f.exception()) is not None
+        ]
+        if failed:
+            told = "; ".join(f"{n} ({type(e).__name__}: {e})" for n, e in failed)
+            raise StoreError(f"compacting and indexing failed for {told}") from failed[
+                0
+            ][1]
 
     def count(self, name: str, where: Filter | None = None) -> int:
         table = self._table(name)
@@ -394,6 +439,7 @@ class LanceBackend:
 
     def refresh(self) -> None:
         self._tables.clear()
+        self._pending.clear()
 
     def drop_table(self, name: str) -> None:
         self._tables.pop(name, None)

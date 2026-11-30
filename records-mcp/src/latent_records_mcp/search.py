@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at 6207a16, below this header:
+# Verbatim copy of kb-store at f2a376f, below this header:
 #   src/kb_store/search.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
@@ -150,7 +150,7 @@ def contains(
     if unknown:
         raise StoreError(f"{unknown} are not among {list(known)}")
     names = [n for n in tables if n in set(backend.table_names())]
-    where = _scope(record_id, where)
+    where = _scope(backend, record_id, where)
     matched = [
         hit
         for name in names
@@ -343,7 +343,35 @@ def _value(name: str, kind: str, value: Any) -> Any:
     return float(value) if kind == "number" else value
 
 
-def _scope(record_id: str | None, where: Filter | None = None) -> Filter | None:
+RECORD_FILTER_IDS = 1000
+"""The most records a filter on fields is resolved to; a filter selecting more is
+applied to the rows themselves."""
+
+
+def _by_record(backend: Backend, where: Filter | None) -> Filter | None:
+    """A filter on fields as the records it selects: a field is the same on every
+    part of a record and indexed on the records table only, so it is resolved there
+    and the parts narrowed by `record_id`. A filter selecting over half the records,
+    or over `RECORD_FILTER_IDS`, is applied to the rows themselves, which hold every
+    field too."""
+    if where is None or "records" not in backend.table_names():
+        return where
+    ids = backend.read("records", columns=["record_id"], where=where)
+    selected = ids["record_id"].to_pylist()
+    if len(selected) > RECORD_FILTER_IDS or len(selected) * 2 > backend.count(
+        "records"
+    ):
+        return where
+    return In("record_id", tuple(sorted(selected)))
+
+
+def _scope(
+    backend: Backend, record_id: str | None, where: Filter | None = None
+) -> Filter | None:
+    """One record's rows, or the rows a filter on fields selects, or both; a single
+    record's are found by its `record_id` alone, so its filter needs no records."""
+    if not record_id:
+        where = _by_record(backend, where)
     scoped = Eq("record_id", record_id) if record_id else None
     if scoped and where:
         return And((scoped, where))
@@ -436,7 +464,7 @@ def search(
             f"{mode} search needs text on both sides; use mode `vector` for images"
         )
     source = TARGETS[target].table
-    scope = _scope(record_id, where)
+    scope = _scope(backend, record_id, where)
 
     chosen: str | None = None
     vector: list[tuple[str, float]] = []
@@ -494,8 +522,9 @@ def _hits(
     titles = {rid: r["title"] for rid, r in records.items()}
     cited: dict[str, list[str]] = {}
     if expand_refs and source != "chunks":
+        cites = And((In("record_id", record_ids), Contains("refs", ids)))
         for chunk in backend.read(
-            "chunks", columns=["id", "refs"], where=Contains("refs", ids)
+            "chunks", columns=["id", "refs"], where=cites
         ).to_pylist():
             for ref in chunk["refs"] or []:
                 cited.setdefault(ref, []).append(chunk["id"])

@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at 6207a16, below this header:
+# Verbatim copy of kb-store at f2a376f, below this header:
 #   src/kb_store/schema.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
@@ -124,7 +124,8 @@ SETTINGS = pa.schema(
     ],
     metadata=_stamp(),
 )
-"""The store's own settings, one row keyed ``store``: what it was built with."""
+"""The store's own settings: the row keyed ``store`` is what it was built with, and
+``built_from`` what each record of a core input was read from."""
 
 
 EQUATIONS = pa.schema(
@@ -169,7 +170,6 @@ ITEM_TABLES: dict[str, ItemTable] = {
             "id",
             infix="chunk",
             bitmap=("record_id",),
-            label_list=("refs",),
             fts="text",
             provenance=("record_id", "chapter", "section", "page_start", "page_end"),
         ),
