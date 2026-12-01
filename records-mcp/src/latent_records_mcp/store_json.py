@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at fe6e28c, below this header:
+# Verbatim copy of kb-store at f2a376f, below this header:
 #   src/kb_store/store_json.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 
@@ -100,6 +100,7 @@ def build_store_json(
     counts: dict[str, int],
     spaces: dict[str, Any],
     chunking: dict[str, int] | None = None,
+    fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         **STORE.stamp(),
@@ -113,6 +114,8 @@ def build_store_json(
     }
     if chunking is not None:
         out["chunking"] = chunking
+    if fields:
+        out["fields"] = fields
     return out
 
 

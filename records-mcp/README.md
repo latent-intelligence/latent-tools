@@ -2,7 +2,7 @@
 
 A standalone, read-only MCP server over a published `kb-store` store, local or in
 object storage. It answers kb-store' `records-tools` contract: `describe`, `search`,
-`contains`, `get`, and every record as a resource, with nothing of the store package installed.
+`contains`, `fields`, `get`, and every record as a resource, with nothing of the store package installed.
 
 ## Install
 

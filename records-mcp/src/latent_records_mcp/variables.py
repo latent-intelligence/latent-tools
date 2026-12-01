@@ -1,4 +1,4 @@
-# Verbatim copy of kb-store at e859313, below this header:
+# Verbatim copy of kb-store at f2a376f, below this header:
 #   src/kb_store/variables.py
 # Do not edit; sync from the store. tests/test_verbatim.py compares it.
 

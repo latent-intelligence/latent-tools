@@ -36,7 +36,7 @@ async def test_the_tools_are_read_only_and_described(store: Store) -> None:
 
     async with Client(build_server(store)) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
-        assert set(tools) == {"describe", "search", "contains", "get"}
+        assert set(tools) == {"describe", "search", "contains", "fields", "get"}
         for tool in tools.values():
             assert tool.annotations is not None, tool.name
             assert tool.annotations.read_only_hint is True, tool.name
@@ -272,9 +272,10 @@ DECLARED = {
     "describe": ({}, "no arguments"),
     "search": (
         {"query": "comb", "space": "hivewright"},
-        "expand_refs, limit, mode, query, record_id, space, target",
+        "expand_refs, limit, mode, query, record_id, space, target, where",
     ),
-    "contains": ({"phrase": "frame card"}, "phrase, record_id, tables"),
+    "contains": ({"phrase": "frame card"}, "phrase, record_id, tables, where"),
+    "fields": ({}, "no arguments"),
     "get": ({"id": "comb-ledger-a"}, "id"),
 }
 
