@@ -159,7 +159,7 @@ def resolve_location(
     if "://" in expanded:
         return _upath(expanded)
     path = Path(expanded)
-    return location(path if path.is_absolute() else base / path).resolve()
+    return location(path if path.is_absolute() else base / path.as_posix()).resolve()
 
 
 #: A variable as `os.path.expandvars` reads one: ``$NAME`` or ``${NAME}``.

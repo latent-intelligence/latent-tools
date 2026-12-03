@@ -15,6 +15,8 @@ dependencies = [
     "python-dotenv>=1.0",
     # serve.py's reply types; pydantic refuses typing.TypedDict before 3.12.
     "typing-extensions>=4.6",
+    # pyarrow reads a zoned timestamp (`ingested_at`) through zoneinfo; Windows has no tz database.
+    "tzdata; sys_platform == 'win32'",
     "lancedb>=0.39,<0.40",
     "pyarrow>=18.0",
     "numpy>=1.26",

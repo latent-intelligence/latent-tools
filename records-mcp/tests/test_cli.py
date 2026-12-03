@@ -35,7 +35,8 @@ def _one_line_refusal(result: Any, says: str) -> None:
 def _declare(folder: str, text: str) -> None:
     from upath import UPath
 
-    (UPath(folder) / f"{folder.rstrip('/').rsplit('/', 1)[-1]}.yaml").write_text(text)
+    directory = UPath(folder)
+    (directory / f"{directory.name}.yaml").write_text(text)
 
 
 @pytest.fixture(autouse=True)
@@ -402,6 +403,7 @@ def test_a_variable_holding_a_tilde_resolves_under_home(
 
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("RECORDS_ROOT", "~/records")
     resolved = resolve_location("${RECORDS_ROOT}/store", tmp_path / "deployment")
     assert resolved == (home / "records" / "store").resolve()
@@ -414,6 +416,7 @@ def test_a_local_root_behind_a_variable_holding_a_tilde_serves(
 
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("RECORDS_HOME", "~/records")
     _declare(str(folder), "schema_version: 1\nroot: ${RECORDS_HOME}\n")
     found = load_deployment_folder(str(folder))
